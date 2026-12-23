@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BD Films Admin</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="sidebar">
+  <div class="brand">BD FILMS <span>ADMIN</span></div>
+  <nav>
+    <a href="#dashboard"><i data-lucide="layout-dashboard"></i>Dashboard</a>
+    <a href="#facebook"><i data-lucide="link"></i>Facebook banners</a>
+    <a href="#popup"><i data-lucide="gallery-vertical-end"></i>Popup banners</a>
+    <a href="#update"><i data-lucide="smartphone"></i>App update</a>
+    <a href="#history"><i data-lucide="history"></i>Update history</a>
+    <a href="#settings"><i data-lucide="settings"></i>Settings</a>
+  </nav>
+  <p class="demo">Local demo mode. Changes stay in this browser and do not reach the app.</p>
+</aside>
+<div id="backdrop"></div>
+<div class="page">
+  <header>
+    <button id="menuBtn" class="btn" aria-label="Open menu" aria-expanded="false">☰</button>
+    <h1 id="heading">Dashboard</h1>
+    <span id="adminName" class="muted"></span>
+  </header>
+  <main id="view"></main>
+</div>
+<dialog id="modal"></dialog>
+<dialog id="confirm">
+  <p id="confirmText"></p>
+  <form method="dialog" class="actions">
+    <button class="btn" value="no">Cancel</button>
+    <button class="btn primary" value="yes">Confirm</button>
+  </form>
+</dialog>
+<div id="toasts" aria-live="polite"></div>
+<script src="https://cdn.jsdelivr.net/npm/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+<script src="script.js"></script>
+</body>
+</html>
