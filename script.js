@@ -1,374 +1,241 @@
-'use strict';
-/* BD Films Admin. Services are async so localStorage can be swapped for
-   Firestore (read/write) and Firebase Storage (uploadImage) without UI changes. */
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, collection, doc, getDoc, getDocs, addDoc, setDoc, deleteDoc, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+import { firebaseConfig } from "./firebase-config.js";
 
-const TZ = 'Asia/Dhaka';
-const todayDhaka = (offsetDays = 0) =>
-  new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(Date.now() + offsetDays * 864e5);
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const $ = (s, root=document) => root.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const validUrl = value => { try { return new URL(value).protocol === "https:"; } catch { return false; } };
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+let currentUser = null, route = "dashboard", contentCache = [], noticeCache = [], updateCache = null;
+const titles = { dashboard:"Dashboard", content:"Movies / Series / Anime", banners:"Popup & Facebook banners", update:"App update" };
 
-const storageService = {
-  read(key, fallback) {
-    try { return JSON.parse(localStorage.getItem('bdf_' + key)) ?? fallback; }
-    catch { return fallback; }
-  },
-  write(key, value) {
-    try { localStorage.setItem('bdf_' + key, JSON.stringify(value)); }
-    catch { throw new Error('Browser storage is full or blocked. Delete some items and try again.'); }
-  },
-  /* DEMO ONLY: keeps a small compressed copy (max 640px JPEG) as a data URL.
-     Replace with a Firebase Storage upload that returns the download URL. */
-  uploadImage(file) {
-    return new Promise((resolve, reject) => {
-      const img = new Image(), src = URL.createObjectURL(file);
-      img.onload = () => {
-        const scale = Math.min(1, 640 / Math.max(img.width, img.height));
-        const c = document.createElement('canvas');
-        c.width = img.width * scale; c.height = img.height * scale;
-        const ctx = c.getContext('2d');
-        ctx.fillStyle = '#000'; ctx.fillRect(0, 0, c.width, c.height);
-        ctx.drawImage(img, 0, 0, c.width, c.height);
-        URL.revokeObjectURL(src);
-        resolve(c.toDataURL('image/jpeg', 0.7));
-      };
-      img.onerror = () => { URL.revokeObjectURL(src); reject(new Error('That file is not a readable image.')); };
-      img.src = src;
-    });
-  }
-};
-
-function collectionService(key) {
-  const all = () => storageService.read(key, []);
-  return {
-    all,
-    get: id => all().find(x => x.id === id),
-    async save(data) {
-      const list = all(), now = new Date().toISOString();
-      const i = list.findIndex(x => x.id === data.id);
-      const item = { ...list[i], ...data, id: data.id || uid(), updatedAt: now };
-      item.createdAt ||= now;
-      i < 0 ? list.unshift(item) : list[i] = item;
-      storageService.write(key, list);
-      return item;
-    },
-    async remove(id) { storageService.write(key, all().filter(x => x.id !== id)); }
-  };
+function toast(message, error=false) {
+  const node=document.createElement("div"); node.className="toast"+(error?" toast-error":""); node.textContent=message;
+  $("#toasts").append(node); setTimeout(()=>node.remove(),3500);
 }
-const bannerService = {
-  ...collectionService('banners'),
-  status(b) {
-    if (!b.active) return 'inactive';
-    if (b.type === 'popup' && todayDhaka() < b.startDate) return 'scheduled';
-    if (b.type === 'popup' && todayDhaka() > b.expiryDate) return 'expired';
-    return 'live';
-  }
-};
-const updateService = {
-  ...collectionService('updates'),
-  async setPublished(id, published) {
-    storageService.write('updates', this.all().map(u =>
-      ({ ...u, published: u.id === id ? published : published ? false : u.published })));
-  }
-};
-
-const demoImage = text => 'data:image/svg+xml,' + encodeURIComponent(
-  `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#3a0c12"/><text x="320" y="195" fill="#fff" font-family="sans-serif" font-size="42" text-anchor="middle">${text}</text></svg>`);
-
-async function seedDemo() {
-  if (storageService.read('seeded', false)) return;
-  await bannerService.save({ type: 'facebook', title: 'Follow BD Films on Facebook', url: 'https://facebook.com/', imageUrl: demoImage('Follow us'), active: true });
-  await bannerService.save({ type: 'popup', title: 'Weekend movie night', description: 'New titles are ready to stream.', imageUrl: demoImage('Movie night'), buttonText: 'Watch now', url: 'https://example.com/', startDate: todayDhaka(), expiryDate: todayDhaka(14), dailyLimit: 2, active: true });
-  await bannerService.save({ type: 'popup', title: 'Holiday collection', description: 'Coming soon.', imageUrl: demoImage('Holiday'), buttonText: '', url: '', startDate: todayDhaka(3), expiryDate: todayDhaka(10), dailyLimit: 1, active: true });
-  await updateService.save({ versionName: '1.0.0', versionCode: 1, apkUrl: 'https://example.com/bdfilms-demo.apk', apkFileName: '', title: 'First release (demo)', whatsNew: 'Initial version of BD Films.', forceUpdate: false, minVersionCode: 1, published: true });
-  storageService.write('seeded', true);
+function showAuth(show) { $("#authScreen").hidden=!show; $("#appShell").hidden=show; }
+function requireConfig() {
+  return !firebaseConfig.apiKey.startsWith("PASTE_") && !firebaseConfig.appId.startsWith("PASTE_");
 }
-
-/* ---------- UI helpers ---------- */
-const $ = (s, root = document) => root.querySelector(s);
-const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
-const icons = () => window.lucide?.createIcons();
-const limitText = n => n ? `${n} time${n > 1 ? 's' : ''} per day` : 'Unlimited';
-const validUrl = v => { try { return ['http:', 'https:'].includes(new URL(v).protocol); } catch { return false; } };
-const btn = (action, label, id = '', cls = '') => `<button type="button" class="btn ${cls}" data-action="${action}" data-id="${id}">${label}</button>`;
-const field = (label, name, value = '', attrs = '', cls = '') => `<label class="${cls}">${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`;
-const area = (label, name, value = '') => `<label class="full">${label}<textarea name="${name}" rows="4" maxlength="1000">${esc(value)}</textarea></label>`;
-const check = (label, name, on) => `<label class="check full"><input type="checkbox" name="${name}" ${on ? 'checked' : ''}>${label}</label>`;
-
-function toast(message) {
-  const t = document.createElement('div');
-  t.className = 'toast'; t.textContent = message;
-  $('#toasts').append(t);
-  setTimeout(() => t.remove(), 3500);
+function setMenu(open) { document.body.classList.toggle("nav",open); }
+async function verifyAdmin(user) {
+  const snap=await getDoc(doc(db,"admins",user.uid));
+  return snap.exists() && snap.data().enabled === true;
 }
-function ask(text) {
-  const d = $('#confirm');
-  $('#confirmText').textContent = text;
-  d.returnValue = 'no'; d.showModal();
-  return new Promise(res => d.addEventListener('close', () => res(d.returnValue === 'yes'), { once: true }));
+async function loadData() {
+  const c=await getDocs(query(collection(db,"content"),orderBy("createdAt","desc")));
+  contentCache=c.docs.map(s=>({id:s.id,...s.data()}));
+  const n=await getDoc(doc(db,"app_config","notices"));
+  noticeCache=n.exists() ? (n.data().notices || []) : [];
+  const u=await getDoc(doc(db,"app_config","update"));
+  updateCache=u.exists()?u.data():null;
 }
-
-/* ---------- views ---------- */
-const titles = { dashboard: 'Dashboard', facebook: 'Facebook banners', popup: 'Popup banners', update: 'App update', history: 'Update history', settings: 'Settings' };
-let route = 'dashboard', query = '', filter = 'all', editingUpdate = null;
-
-function bannerRows(type) {
-  const rows = bannerService.all().filter(b => b.type === type
-    && (filter === 'all' || bannerService.status(b) === filter)
-    && `${b.title} ${b.description || ''} ${b.url || ''}`.toLowerCase().includes(query));
-  return rows.map(b => {
-    const s = bannerService.status(b);
-    const meta = type === 'popup' ? `${b.startDate} to ${b.expiryDate}, ${limitText(b.dailyLimit)}` : b.url;
-    return `<article class="item"><img src="${esc(b.imageUrl)}" alt=""><div class="info">
-      <h3>${esc(b.title)}</h3><span class="tag ${s}">${s}</span><span class="muted">${esc(meta)}</span>
-      <div class="actions">${btn('preview', 'Preview', b.id)}${btn('edit', 'Edit', b.id)}${btn('toggle', b.active ? 'Deactivate' : 'Activate', b.id)}${btn('delete', 'Delete', b.id, 'danger')}</div></div></article>`;
-  }).join('') || '<div class="empty">No banners match. Add one or clear the search and filter.</div>';
+function nav() {
+  const next=location.hash.slice(1); route=titles[next]?next:"dashboard";
+  $("#heading").textContent=titles[route]; setMenu(false); render();
 }
-
-function historyRows() {
-  const rows = updateService.all().filter(u =>
-    (filter === 'all' || (filter === 'published') === u.published)
-    && `${u.versionName} ${u.versionCode} ${u.title} ${u.whatsNew}`.toLowerCase().includes(query));
-  return rows.map(u => `<article class="item"><div class="info">
-    <h3>${esc(u.versionName)} (code ${u.versionCode}): ${esc(u.title)}</h3>
-    <span class="tag ${u.published ? 'live' : ''}">${u.published ? 'published' : 'draft'}</span>${u.forceUpdate ? '<span class="tag scheduled">force update</span>' : ''}
-    <span class="muted">Minimum code ${u.minVersionCode}, saved ${new Date(u.updatedAt).toLocaleString('en-GB', { timeZone: TZ })}</span>
-    <div class="actions">${btn('previewUpdate', 'Preview', u.id)}${btn('editUpdate', 'Edit', u.id)}${btn('publish', u.published ? 'Unpublish' : 'Publish', u.id)}${btn('deleteUpdate', 'Delete', u.id, 'danger')}</div></div></article>`).join('')
-    || '<div class="empty">No updates match.</div>';
-}
-
-const toolbar = (options, extra = '') => `<div class="toolbar"><input id="search" type="search" placeholder="Search" aria-label="Search">
-  <select id="filter" aria-label="Filter by status">${options.map(o => `<option value="${o}">${o === 'all' ? 'All statuses' : o}</option>`).join('')}</select>${extra}</div>`;
-
-const views = {
-  dashboard() {
-    const banners = bannerService.all(), live = t => banners.filter(b => b.type === t && bannerService.status(b) === 'live').length;
-    const current = updateService.all().find(u => u.published);
-    const stat = (n, label) => `<div class="stat"><b>${esc(n)}</b>${label}</div>`;
-    return `<div class="stats">${stat(live('popup'), 'Live popup banners')}${stat(live('facebook'), 'Active Facebook banners')}${stat(banners.length, 'Total banners')}${stat(current?.versionName ?? 'None', 'Published app version')}</div>
-      <div class="actions">${btn('addPopup', 'Add popup banner', '', 'primary')}${btn('addFacebook', 'Add Facebook banner')}<a class="btn" href="#update">Create app update</a></div>
-      <p class="muted" style="margin-top:20px">Today in Dhaka: ${todayDhaka()}</p>`;
-  },
-  facebook: () => toolbar(['all', 'live', 'inactive'], btn('addFacebook', 'Add banner', '', 'primary')) + '<div id="list"></div>',
-  popup: () => toolbar(['all', 'live', 'scheduled', 'expired', 'inactive'], btn('addPopup', 'Add banner', '', 'primary')) + '<div id="list"></div>',
-  history: () => toolbar(['all', 'published', 'draft']) + '<div id="list"></div>',
-  update() {
-    const u = updateService.get(editingUpdate) || {};
-    return `<form id="updateForm" class="panel fields" novalidate>
-      ${field('Version name', 'versionName', u.versionName, 'placeholder="1.1.0"')}
-      ${field('Version code', 'versionCode', u.versionCode, 'type="number" min="1"')}
-      <label class="full">APK file<input type="file" name="apk" accept=".apk"><small id="apkInfo">${u.apkFileName ? 'Selected earlier: ' + esc(u.apkFileName) + '. ' : ''}The file is not uploaded. Only its name and size are recorded, so host it yourself and enter the URL below.</small></label>
-      ${field('APK download URL', 'apkUrl', u.apkUrl, 'type="url" placeholder="https://"', 'full')}
-      ${field('Update title', 'title', u.title, 'maxlength="80"', 'full')}
-      ${area('What’s new', 'whatsNew', u.whatsNew)}
-      ${field('Minimum supported version code', 'minVersionCode', u.minVersionCode ?? 1, 'type="number" min="1"')}
-      ${check('Force update', 'forceUpdate', u.forceUpdate)}
-      <p class="error full" role="alert"></p>
-      <div class="actions full"><button class="btn" name="intent" value="draft">Save as draft</button><button class="btn primary" name="intent" value="publish">Publish</button>${btn('previewForm', 'Preview')}${btn('newUpdate', 'Clear form')}</div></form>`;
-  },
-  settings() {
-    const p = storageService.read('prefs', {});
-    return `<form id="settingsForm" class="panel fields">${field('Admin name', 'adminName', p.adminName, 'maxlength="40"')}
-      ${field('Daily reset timezone', 'tz', TZ, 'disabled')}${check('Compact layout', 'compact', p.compact)}
-      <div class="actions full"><button class="btn primary">Save settings</button></div></form>
-      <div class="panel" style="margin-top:16px"><h3>Data</h3><p class="muted">Export a JSON copy of your configuration, or restore the demo data.</p>
-      <div class="actions" style="margin-top:10px">${btn('export', 'Export JSON')}${btn('reset', 'Reset demo data', '', 'danger')}</div></div>`;
-  }
-};
-
-const renderList = () => {
-  const list = $('#list');
-  if (list) list.innerHTML = route === 'history' ? historyRows() : bannerRows(route);
-};
 function render() {
-  const p = storageService.read('prefs', {});
-  document.body.classList.toggle('compact', !!p.compact);
-  $('#adminName').textContent = p.adminName || '';
-  $('#heading').textContent = titles[route];
-  $('#view').innerHTML = views[route]();
-  if ($('#search')) { $('#search').value = query; $('#filter').value = filter; }
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.hash === '#' + route));
-  renderList(); icons();
+  if(!currentUser) return;
+  $("#adminName").textContent=currentUser.email || "Admin";
+  document.querySelectorAll("nav a").forEach(a=>a.classList.toggle("on",a.dataset.route===route));
+  const view=$("#view");
+  if(route==="dashboard") view.innerHTML=dashboardView();
+  if(route==="content") view.innerHTML=contentView();
+  if(route==="banners") view.innerHTML=bannersView();
+  if(route==="update") view.innerHTML=updateView();
+  window.lucide?.createIcons();
 }
-function setMenu(open) {
-  document.body.classList.toggle('nav', open);
-  $('#menuBtn').setAttribute('aria-expanded', open);
+function dashboardView() {
+  const visible=contentCache.filter(x=>x.isVisible===true).length;
+  const movies=contentCache.filter(x=>x.type==="movie").length;
+  const series=contentCache.filter(x=>x.type==="series"||x.type==="anime").length;
+  return `<div class="stats">
+    <div class="stat"><b>${contentCache.length}</b>Total content</div>
+    <div class="stat"><b>${visible}</b>Published titles</div>
+    <div class="stat"><b>${movies}</b>Movies</div>
+    <div class="stat"><b>${series}</b>Series & Anime</div>
+    <div class="stat"><b>${noticeCache.length}</b>App banners / notices</div>
+    <div class="stat"><b>${updateCache?.isEnabled?"ON":"OFF"}</b>App update</div>
+  </div><div class="panel"><h2>Production database connected</h2><p class="muted">Changes saved here are written to Cloud Firestore. The Android app still needs its Firestore listener implementation and a successful build before end-to-end sync can be considered complete.</p><div class="actions"><a class="btn primary" href="#content">Manage content</a><a class="btn" href="#banners">Manage banners</a></div></div>`;
 }
-function navigate() {
-  const next = location.hash.slice(1);
-  route = titles[next] ? next : 'dashboard';
-  if (route !== 'update') editingUpdate = null;
-  query = ''; filter = 'all'; setMenu(false); render();
+function contentView() {
+  const rows=contentCache.map(x=>`<article class="item">
+    <img src="${esc(x.posterUrl)}" alt="" onerror="this.style.display='none'">
+    <div class="info"><h3>${esc(x.title)}</h3><span class="tag">${esc(x.type)}</span><span class="tag ${x.isVisible?"live":"inactive"}">${x.isVisible?"published":"hidden"}</span>
+    <p class="muted">${esc(x.year)} · ${esc(x.genres)}</p><div class="actions">
+    <button class="btn" data-edit-content="${esc(x.id)}">Edit</button><button class="btn" data-episodes="${esc(x.id)}">Seasons / Episodes</button><button class="btn danger" data-delete-content="${esc(x.id)}">Delete</button></div></div></article>`).join("");
+  return `<div class="toolbar"><input id="contentSearch" type="search" placeholder="Search titles"><button class="btn primary" id="addContent">Add content</button></div><div id="contentList">${rows||'<div class="empty">No content yet. Add your first title.</div>'}</div>`;
 }
+function bannersView() {
+  const cards=noticeCache.map((n,i)=>`<article class="item"><img src="${esc(n.imageUrl)}" alt="" onerror="this.style.display='none'"><div class="info"><h3>${esc(n.title)}</h3>
+    <span class="tag">${n.isFacebookGroup?"Facebook":"Popup"}</span><span class="tag ${n.isEnabled?"live":"inactive"}">${n.isEnabled?"enabled":"disabled"}</span>
+    <p class="muted">Frequency: ${esc(n.frequency)} · Priority: ${Number(n.priority)||0}</p>
+    <div class="actions"><button class="btn" data-edit-notice="${i}">Edit</button><button class="btn danger" data-delete-notice="${i}">Delete</button></div></div></article>`).join("");
+  return `<div class="toolbar"><button class="btn primary" id="addPopup">Add popup banner</button><button class="btn" id="addFacebook">Add Facebook banner</button></div>
+    <p class="muted">These notices are saved in Firestore at app_config/notices and are intended for in-app display, not push notifications.</p><div id="noticeList">${cards||'<div class="empty">No banners configured.</div>'}</div>`;
+}
+function updateView() {
+ const u=updateCache||{};
+ return `<form id="updateForm" class="panel fields">
+ ${field("Version name","latestVersionName",u.latestVersionName||"")}
+ ${field("Version code","latestVersionCode",u.latestVersionCode||1,'type="number" min="1"')}
+ ${field("Minimum supported version code","minVersionCode",u.minVersionCode||1,'type="number" min="1"')}
+ ${field("APK download URL","updateUrl",u.updateUrl||"",'type="url" class="full"')}
+ ${field("Update title","title",u.title||"Update Available",'class="full"')}
+ ${area("What's new / Changelog","changelog",u.changelog||"")}
+ ${check("Force update","isForceUpdate",!!u.isForceUpdate)}
+ ${check("Enable this update","isEnabled",!!u.isEnabled)}
+ <div class="actions full"><button class="btn primary">Save update configuration</button></div></form>`;
+}
+function field(label,name,value="",attrs="") { return `<label>${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`; }
+function area(label,name,value="") { return `<label class="full">${label}<textarea name="${name}" rows="4">${esc(value)}</textarea></label>`; }
+function check(label,name,on) { return `<label class="check"><input type="checkbox" name="${name}" ${on?"checked":""}>${label}</label>`; }
+function openDialog(html) { const m=$("#modal"); m.innerHTML=html; m.showModal(); return m; }
 
-/* ---------- banner form and previews ---------- */
-function openBanner(type, b = {}) {
-  const popup = type === 'popup', m = $('#modal');
-  let image = b.imageUrl || '', loading = false;
-  m.innerHTML = `<h2>${b.id ? 'Edit' : 'Add'} ${popup ? 'popup' : 'Facebook'} banner</h2><form class="fields" novalidate>
-    ${field('Title', 'title', b.title, 'maxlength="80"', 'full')}
-    ${popup ? area('Description', 'description', b.description) : ''}
-    <label class="full">Image<input type="file" name="image" accept="image/*"><small>Demo mode keeps a compressed preview copy in this browser.</small></label>
-    <img class="full" id="thumb" alt="Selected image" src="${esc(image)}" ${image ? '' : 'hidden'} style="max-height:180px">
-    ${field(popup ? 'Destination URL (optional)' : 'Facebook URL', 'url', b.url, 'type="url" placeholder="https://"', 'full')}
-    ${popup ? field('Button text (optional)', 'buttonText', b.buttonText, 'maxlength="30"') +
-      `<label>Daily display limit<select name="dailyLimit">${[1, 2, 3, 4, 5, 0].map(n => `<option value="${n}" ${n === (b.dailyLimit ?? 1) ? 'selected' : ''}>${limitText(n)}</option>`).join('')}</select></label>` +
-      field('Start date', 'startDate', b.startDate || todayDhaka(), 'type="date"') +
-      field('Expiry date', 'expiryDate', b.expiryDate || todayDhaka(7), 'type="date"') : ''}
-    ${check('Active', 'active', b.active ?? true)}
-    <p class="error full" role="alert"></p>
-    <div class="actions full"><button class="btn primary">Save banner</button>${btn('close', 'Cancel')}</div></form>`;
-  const form = $('form', m);
-  form.image.onchange = async () => {
-    const file = form.image.files[0];
-    if (!file) return;
-    loading = true;
-    try { image = await storageService.uploadImage(file); $('#thumb').src = image; $('#thumb').hidden = false; $('.error', m).textContent = ''; }
-    catch (e) { $('.error', m).textContent = e.message; }
-    loading = false;
-  };
-  form.onsubmit = async e => {
-    e.preventDefault();
-    const d = Object.fromEntries(new FormData(form));
-    delete d.image;
-    for (const k of Object.keys(d)) d[k] = d[k].trim();
-    const host = validUrl(d.url) ? new URL(d.url).hostname : '';
-    const error =
-      !d.title ? 'Enter a title.' :
-      loading ? 'The image is still processing. Try again in a moment.' :
-      !image ? 'Choose an image.' :
-      !popup && !/(^|\.)(facebook\.com|fb\.com|fb\.watch)$/.test(host) ? 'Enter a valid Facebook link starting with https://' :
-      d.url && !host ? 'Destination URL must start with http:// or https://' :
-      popup && d.buttonText && !d.url ? 'Add a destination URL for the button.' :
-      popup && (!d.startDate || !d.expiryDate) ? 'Choose both dates.' :
-      popup && d.expiryDate < d.startDate ? 'Expiry date cannot be before the start date.' : '';
-    if (error) { $('.error', m).textContent = error; return; }
-    if (popup) d.dailyLimit = Number(d.dailyLimit);
-    try {
-      await bannerService.save({ ...d, id: b.id, type, imageUrl: image, active: form.active.checked });
-      m.close(); render(); toast('Banner saved');
-    } catch (err) { $('.error', m).textContent = err.message; }
-  };
-  m.showModal();
+function contentForm(item={}) {
+ const isEdit=!!item.id;
+ const m=openDialog(`<h2>${isEdit?"Edit":"Add"} content</h2><form id="contentForm" class="fields">
+ ${field("Title","title",item.title||"",'required class="full"')}
+ <label>Type<select name="type"><option value="movie" ${item.type==="movie"?"selected":""}>Movie</option><option value="series" ${item.type==="series"?"selected":""}>Series</option><option value="anime" ${item.type==="anime"?"selected":""}>Anime</option></select></label>
+ ${field("Poster image URL","posterUrl",item.posterUrl||"",'type="url" required')}
+ ${field("Banner image URL","bannerUrl",item.bannerUrl||"",'type="url"')}
+ ${field("Year","year",item.year||"")}
+ ${field("Rating","rating",item.rating||"")}
+ ${field("Duration","duration",item.duration||"")}
+ ${field("Genres (comma separated)","genres",item.genres||"")}
+ ${field("Languages (comma separated)","languages",item.languages||"")}
+ ${field("OTT platform","ottPlatform",item.ottPlatform||"")}
+ ${field("Stream URL","streamUrl",item.streamUrl||"",'type="url"')}
+ ${field("Download URL","downloadUrl",item.downloadUrl||"",'type="url"')}
+ ${area("Description","description",item.description||"")}
+ ${check("Pin this title","isPinned",!!item.isPinned)}
+ ${check("Show in Recently Uploaded","isRecentlyUploaded",item.isRecentlyUploaded!==false)}
+ ${check("Publish / visible in app","isVisible",item.isVisible!==false)}
+ <div class="error full" id="contentError"></div><div class="actions full"><button class="btn primary">Save content</button><button type="button" class="btn" data-close>Cancel</button></div></form>`);
+ m.querySelector("#contentForm").onsubmit=async e=>{
+  e.preventDefault(); const f=e.currentTarget, d=Object.fromEntries(new FormData(f));
+  for(const k of Object.keys(d)) if(typeof d[k]==="string") d[k]=d[k].trim();
+  for(const k of ["isPinned","isRecentlyUploaded","isVisible"]) d[k]=f[k].checked;
+  if(!d.title||!validUrl(d.posterUrl)){ $("#contentError",m).textContent="Enter a title and a valid HTTPS poster URL.";return; }
+  if(d.bannerUrl&&!validUrl(d.bannerUrl)){ $("#contentError",m).textContent="Banner URL must use HTTPS.";return; }
+  if(d.streamUrl&&!validUrl(d.streamUrl)){ $("#contentError",m).textContent="Stream URL must use HTTPS.";return; }
+  if(d.downloadUrl&&!validUrl(d.downloadUrl)){ $("#contentError",m).textContent="Download URL must use HTTPS.";return; }
+  try{
+   const payload={...d,updatedAt:serverTimestamp()};
+   if(isEdit) await setDoc(doc(db,"content",item.id),payload,{merge:true});
+   else {payload.createdAt=serverTimestamp(); await addDoc(collection(db,"content"),payload);}
+   m.close(); await refresh(); toast("Content saved to Firestore");
+  }catch(err){ $("#contentError",m).textContent=err.message; }
+ };
 }
-
-function showPreview(html) {
-  const m = $('#modal');
-  m.innerHTML = `<div class="phone"><div class="card">${html}</div></div><div class="actions">${btn('close', 'Close preview')}</div>`;
-  m.showModal();
-}
-const bannerPreview = b => `<img src="${esc(b.imageUrl)}" alt=""><h3>${esc(b.title)}</h3><p>${esc(b.description)}</p>` +
-  (validUrl(b.url) ? `<a href="${esc(b.url)}" target="_blank" rel="noopener">${esc(b.buttonText || 'Open link')}</a>` : '');
-const updatePreview = u => `<h3>${esc(u.title || 'Update title')}</h3><p>Version ${esc(u.versionName)}</p><p>${esc(u.whatsNew)}</p>` +
-  `<p class="muted">${u.forceUpdate ? 'This update is required.' : 'You can update later.'}</p>` +
-  (validUrl(u.apkUrl) ? `<a href="${esc(u.apkUrl)}" target="_blank" rel="noopener">Update now</a>` : '');
-
-function formData(form) {
-  const d = Object.fromEntries(new FormData(form));
-  delete d.apk; delete d.intent;
-  for (const k of Object.keys(d)) d[k] = d[k].trim();
-  d.versionCode = Number(d.versionCode);
-  d.minVersionCode = Number(d.minVersionCode);
-  d.forceUpdate = form.forceUpdate.checked;
-  const file = form.apk.files[0];
-  if (file) { d.apkFileName = file.name; d.apkSize = file.size; }
-  return d;
-}
-
-async function confirmPublish(u) {
-  const live = updateService.all().find(x => x.published && x.id !== u.id);
-  const warning = live && u.versionCode < live.versionCode ? ' Its version code is LOWER than the published one.' : '';
-  return ask(`Publish version ${u.versionName}? It replaces any published version in this demo.${warning}`);
-}
-
-async function submitUpdate(form, publish) {
-  const d = formData(form);
-  const error =
-    !d.versionName || !d.title || !d.whatsNew ? 'Enter the version name, title and what’s new.' :
-    !Number.isInteger(d.versionCode) || d.versionCode < 1 ? 'Version code must be a whole number, 1 or higher.' :
-    updateService.all().some(u => u.id !== editingUpdate && u.versionCode === d.versionCode) ? 'That version code already exists.' :
-    !Number.isInteger(d.minVersionCode) || d.minVersionCode < 1 || d.minVersionCode > d.versionCode ? 'Minimum version code must be between 1 and the version code.' :
-    (publish || d.apkUrl) && !validUrl(d.apkUrl) ? 'Enter a valid APK download URL.' :
-    d.apkFileName && !/\.apk$/i.test(d.apkFileName) ? 'Choose a file ending in .apk.' : '';
-  if (error) { $('.error', form).textContent = error; return; }
-  if (publish && !await confirmPublish({ ...d, id: editingUpdate })) return;
-  const saved = await updateService.save({ ...d, id: editingUpdate, published: false });
-  if (publish) await updateService.setPublished(saved.id, true);
-  editingUpdate = null;
-  location.hash = 'history';
-  toast(publish ? 'Update published (local demo)' : 'Draft saved');
-}
-
-/* ---------- actions ---------- */
-const actions = {
-  addPopup: () => openBanner('popup'),
-  addFacebook: () => openBanner('facebook'),
-  close: () => $('#modal').close(),
-  edit: id => { const b = bannerService.get(id); openBanner(b.type, b); },
-  preview: id => showPreview(bannerPreview(bannerService.get(id))),
-  async toggle(id) {
-    const b = bannerService.get(id);
-    await bannerService.save({ id, active: !b.active }); renderList(); toast(b.active ? 'Banner deactivated' : 'Banner activated');
-  },
-  async delete(id) {
-    if (!await ask('Delete this banner? This cannot be undone.')) return;
-    await bannerService.remove(id); renderList(); toast('Banner deleted');
-  },
-  previewUpdate: id => showPreview(updatePreview(updateService.get(id))),
-  previewForm: () => showPreview(updatePreview(formData($('#updateForm')))),
-  newUpdate: () => { editingUpdate = null; render(); },
-  editUpdate: id => { editingUpdate = id; location.hash = 'update'; },
-  async publish(id) {
-    const u = updateService.get(id);
-    if (!u.published && !validUrl(u.apkUrl)) return toast('Add an APK download URL before publishing');
-    if (u.published ? !await ask('Unpublish this version?') : !await confirmPublish(u)) return;
-    await updateService.setPublished(id, !u.published); renderList(); toast(u.published ? 'Update unpublished' : 'Update published (local demo)');
-  },
-  async deleteUpdate(id) {
-    if (!await ask('Delete this update record? This cannot be undone.')) return;
-    await updateService.remove(id);
-    if (editingUpdate === id) editingUpdate = null;
-    renderList(); toast('Update deleted');
-  },
-  export() {
-    const data = { banners: bannerService.all(), updates: updateService.all(), prefs: storageService.read('prefs', {}), timezone: TZ };
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-    a.download = `bdfilms-config-${todayDhaka()}.json`;
-    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    toast('Configuration exported');
-  },
-  async reset() {
-    if (!await ask('Replace all banners, updates and settings with demo data?')) return;
-    ['banners', 'updates', 'prefs', 'seeded'].forEach(k => localStorage.removeItem('bdf_' + k));
-    editingUpdate = null;
-    await seedDemo(); render(); toast('Demo data restored');
+function episodeManager(contentId) {
+ const item=contentCache.find(x=>x.id===contentId); if(!item)return;
+ openDialog(`<h2>Seasons & episodes · ${esc(item.title)}</h2><div id="seasonEditor" class="fields">
+ ${field("Season number","seasonNumber",1,'type="number" min="1"')}
+ ${field("Season title","seasonTitle","Season 1")}
+ <div class="actions full"><button class="btn primary" id="saveSeason">Save season</button></div></div>
+ <hr><div id="seasonList" class="full">Loading seasons…</div><div class="actions"><button class="btn" data-close>Close</button></div>`);
+ const m=$("#modal");
+ async function loadSeasons(){
+  const snap=await getDocs(collection(db,"content",contentId,"seasons"));
+  const list= snap.docs.map(d=>({id:d.id,...d.data()}));
+  $("#seasonList",m).innerHTML=list.map(s=>`<section class="panel"><h3>${esc(s.title||"Season "+s.seasonNumber)}</h3><div class="actions"><button class="btn" data-add-episode="${esc(s.id)}">Add episode</button></div><div id="episodes-${esc(s.id)}" class="episode-list">Loading episodes…</div></section>`).join("")||'<p class="muted">No seasons added.</p>';
+  for(const s of list){
+   const eps=await getDocs(collection(db,"content",contentId,"seasons",s.id,"episodes"));
+   $("#episodes-"+CSS.escape(s.id),m).innerHTML=eps.docs.map(e=>{const x=e.data();return `<div class="episode-row">E${x.episodeNumber} · ${esc(x.title)} <button class="btn danger" data-delete-episode="${esc(s.id)}|${esc(e.id)}">Delete</button></div>`;}).join("")||'<p class="muted">No episodes.</p>';
   }
-};
-
-const fail = e => toast(e.message || 'Something went wrong');
-document.addEventListener('click', e => {
-  const el = e.target.closest('[data-action]');
-  if (el) Promise.resolve(actions[el.dataset.action](el.dataset.id)).catch(fail);
+ }
+ $("#saveSeason",m).onclick=async()=>{
+  const f=$("#seasonEditor",m),n=Number(f.seasonNumber.value),title=f.seasonTitle.value.trim();
+  if(!Number.isInteger(n)||n<1||!title)return toast("Enter a valid season number and title",true);
+  await setDoc(doc(db,"content",contentId,"seasons",String(n)),{seasonNumber:n,title,updatedAt:serverTimestamp()},{merge:true}); await loadSeasons();toast("Season saved");
+ };
+ m.addEventListener("click",async e=>{
+  const add=e.target.closest("[data-add-episode]"); if(add) episodeForm(contentId,add.dataset.addEpisode,loadSeasons);
+  const del=e.target.closest("[data-delete-episode]"); if(del){const [sid,eid]=del.dataset.deleteEpisode.split("|");if(confirm("Delete this episode?")){await deleteDoc(doc(db,"content",contentId,"seasons",sid,"episodes",eid));await loadSeasons();}}
+ });
+ loadSeasons().catch(err=>toast(err.message,true));
+}
+function episodeForm(contentId,seasonId,onSaved) {
+ const m=openDialog(`<h2>Add episode</h2><form id="episodeForm" class="fields">
+ ${field("Episode number","episodeNumber",1,'type="number" min="1"')}
+ ${field("Episode title","title","",'required')}
+ ${field("Thumbnail URL","thumbnailUrl","",'type="url"')}
+ ${field("Duration","duration","")}
+ ${field("Stream URL","streamUrl","",'type="url" required class="full"')}
+ ${field("Download URL","downloadUrl","",'type="url" class="full"')}
+ ${area("Description","description","")}
+ <div class="error full" id="episodeError"></div><div class="actions full"><button class="btn primary">Save episode</button></div></form>`);
+ $("#episodeForm",m).onsubmit=async e=>{
+  e.preventDefault();const f=e.currentTarget,d=Object.fromEntries(new FormData(f));d.episodeNumber=Number(d.episodeNumber);
+  if(!Number.isInteger(d.episodeNumber)||d.episodeNumber<1||!d.title.trim()||!validUrl(d.streamUrl)){ $("#episodeError",m).textContent="Episode number, title and HTTPS stream URL are required.";return; }
+  if(d.thumbnailUrl&&!validUrl(d.thumbnailUrl)||d.downloadUrl&&!validUrl(d.downloadUrl)){ $("#episodeError",m).textContent="Image and download URLs must use HTTPS.";return; }
+  try{await addDoc(collection(db,"content",contentId,"seasons",seasonId,"episodes"),{...d,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});m.close();await onSaved();toast("Episode saved");}
+  catch(err){ $("#episodeError",m).textContent=err.message; }
+ };
+}
+function noticeForm(index=null,type="popup") {
+ const old=index===null?{}:noticeCache[index]; const fb=type==="facebook";
+ const m=openDialog(`<h2>${old?"Edit":"Add"} ${fb?"Facebook":"popup"} banner</h2><form id="noticeForm" class="fields">
+ ${field("Title","title",old.title||"",'required class="full"')}
+ ${field("Image URL (HTTPS)","imageUrl",old.imageUrl||"",'type="url" class="full"')}
+ ${field("Message","message",old.message||"",'class="full"')}
+ ${field("Button text","buttonText",old.buttonText||"")}
+ ${field("Action URL","actionUrl",old.actionUrl||"",'type="url"')}
+ ${field("Priority","priority",old.priority??(fb?100:0),'type="number"')}
+ <label>Frequency<select name="frequency">${["ONCE_PER_DAY","TWICE_PER_DAY","THREE_PER_DAY","FOUR_PER_DAY","EVERY_TIME"].map(x=>`<option ${(old.frequency||"ONCE_PER_DAY")===x?"selected":""}>${x}</option>`).join("")}</select></label>
+ ${check("Enabled","isEnabled",old.isEnabled!==false)}
+ <div class="error full" id="noticeError"></div><div class="actions full"><button class="btn primary">Save banner</button><button type="button" class="btn" data-close>Cancel</button></div></form>`);
+ $("#noticeForm",m).onsubmit=async e=>{
+  e.preventDefault();const f=e.currentTarget,d=Object.fromEntries(new FormData(f));d.priority=Number(d.priority)||0;d.isEnabled=f.isEnabled.checked;d.isFacebookGroup=fb;
+  d.id=old.id||("notice_"+Date.now());
+  if(!d.title.trim()||!validUrl(d.imageUrl)||d.actionUrl&&!validUrl(d.actionUrl)){ $("#noticeError",m).textContent="Title, HTTPS image URL and valid optional action URL are required.";return; }
+  try{const next=[...noticeCache];if(index===null)next.push(d);else next[index]=d;await setDoc(doc(db,"app_config","notices"),{isPublished:true,notices:next,updatedAt:serverTimestamp()},{merge:true});m.close();await refresh();toast("Banner saved to Firestore");}
+  catch(err){ $("#noticeError",m).textContent=err.message; }
+ };
+}
+async function refresh(){await loadData();render();}
+$("#loginForm").addEventListener("submit",async e=>{
+ e.preventDefault();$("#loginError").textContent="";
+ if(!requireConfig()){ $("#loginError").textContent="Firebase Web config is missing. Complete firebase-config.js using FIREBASE_SETUP.md.";return; }
+ const f=e.currentTarget;try{await signInWithEmailAndPassword(auth,f.email.value.trim(),f.password.value);}
+ catch(err){$("#loginError").textContent=err.code==="auth/invalid-credential"?"Email or password is incorrect.":err.message;}
 });
-document.addEventListener('input', e => {
-  if (e.target.id === 'search') { query = e.target.value.trim().toLowerCase(); renderList(); }
-  if (e.target.id === 'filter') { filter = e.target.value; renderList(); }
+onAuthStateChanged(auth,async user=>{
+ currentUser=user;
+ if(!user){showAuth(true);return;}
+ try{
+  if(!requireConfig()) throw new Error("Firebase Web config is not set. Edit firebase-config.js.");
+  if(!await verifyAdmin(user)){await signOut(auth);throw new Error("This account is not an enabled administrator. Ask the project owner to check admins/{UID}.");}
+  await refresh();showAuth(false);nav();
+ }catch(err){showAuth(true);$("#loginError").textContent=err.message;console.error(err);}
 });
-document.addEventListener('submit', e => {
-  if (e.target.id === 'updateForm') {
-    e.preventDefault();
-    submitUpdate(e.target, e.submitter?.value === 'publish').catch(fail);
-  }
-  if (e.target.id === 'settingsForm') {
-    e.preventDefault();
-    try {
-      storageService.write('prefs', { adminName: e.target.adminName.value.trim(), compact: e.target.compact.checked });
-      render(); toast('Settings saved');
-    } catch (err) { fail(err); }
-  }
+$("#logoutBtn").onclick=()=>signOut(auth).catch(e=>toast(e.message,true));
+$("#menuBtn").onclick=()=>setMenu(!document.body.classList.contains("nav"));
+$("#backdrop").onclick=()=>setMenu(false);
+window.addEventListener("hashchange",nav);
+document.addEventListener("click",async e=>{
+ const t=e.target;
+ if(t.matches("[data-close]")){$("#modal").close();return;}
+ if(t.id==="addContent")contentForm();
+ if(t.matches("[data-edit-content]")){const x=contentCache.find(v=>v.id===t.dataset.editContent);if(x)contentForm(x);}
+ if(t.matches("[data-episodes]"))episodeManager(t.dataset.episodes);
+ if(t.matches("[data-delete-content]")){if(confirm("Permanently delete this title? Subcollection seasons/episodes must be removed separately.")){await deleteDoc(doc(db,"content",t.dataset.deleteContent));await refresh();toast("Title deleted");}}
+ if(t.id==="addPopup")noticeForm(null,"popup");
+ if(t.id==="addFacebook")noticeForm(null,"facebook");
+ if(t.matches("[data-edit-notice]"))noticeForm(Number(t.dataset.editNotice),noticeCache[Number(t.dataset.editNotice)]?.isFacebookGroup?"facebook":"popup");
+ if(t.matches("[data-delete-notice]")){const i=Number(t.dataset.deleteNotice);if(confirm("Delete this banner?")){const next=noticeCache.filter((_,j)=>j!==i);await setDoc(doc(db,"app_config","notices"),{isPublished:true,notices:next,updatedAt:serverTimestamp()},{merge:true});await refresh();toast("Banner deleted");}}
 });
-$('#menuBtn').onclick = () => setMenu(!document.body.classList.contains('nav'));
-$('#backdrop').onclick = () => setMenu(false);
-document.addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
-window.addEventListener('hashchange', navigate);
-seedDemo().catch(fail).finally(navigate);
+document.addEventListener("input",e=>{
+ if(e.target.id==="contentSearch"){const q=e.target.value.toLowerCase();$("#contentList").innerHTML=contentCache.filter(x=>x.title?.toLowerCase().includes(q)).map(x=>`<article class="item"><img src="${esc(x.posterUrl)}" alt=""><div class="info"><h3>${esc(x.title)}</h3><span class="tag">${esc(x.type)}</span><div class="actions"><button class="btn" data-edit-content="${esc(x.id)}">Edit</button><button class="btn" data-episodes="${esc(x.id)}">Seasons / Episodes</button><button class="btn danger" data-delete-content="${esc(x.id)}">Delete</button></div></div></article>`).join("")||'<div class="empty">No matches.</div>';}
+});
+$("#view").addEventListener("submit",async e=>{
+ if(e.target.id!=="updateForm")return;e.preventDefault();const f=e.target,d=Object.fromEntries(new FormData(f));
+ d.latestVersionCode=Number(d.latestVersionCode);d.minVersionCode=Number(d.minVersionCode);d.isForceUpdate=f.isForceUpdate.checked;d.isEnabled=f.isEnabled.checked;
+ if(!d.latestVersionName||!d.title||!Number.isInteger(d.latestVersionCode)||d.latestVersionCode<1||!Number.isInteger(d.minVersionCode)||d.minVersionCode<1||d.minVersionCode>d.latestVersionCode||d.isEnabled&&!validUrl(d.updateUrl)){toast("Check version fields and enter a valid HTTPS APK URL before enabling.",true);return;}
+ try{await setDoc(doc(db,"app_config","update"),{...d,isPublished:true,updatedAt:serverTimestamp()},{merge:true});await refresh();toast("Update configuration saved");}catch(err){toast(err.message,true);}
+});
+if(!requireConfig()) $("#loginError").textContent="Setup required: add Firebase Web app values in firebase-config.js (see FIREBASE_SETUP.md).";
