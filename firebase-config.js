@@ -1,9 +1,8 @@
-// Firebase Web App configuration.
-// Firebase Console → Project settings → Your apps → Add app (Web).
-// Paste the WEB app config values here. Do not use the Android mobilesdk_app_id.
+// Firebase Web App configuration for BD Films Admin.
 export const firebaseConfig = {
-  apiKey: "PASTE_FIREBASE_WEB_API_KEY",
+  apiKey: "AIzaSyAqmZycZIucGrhxfEWeZmNA5qRM_iUcSXo",
   authDomain: "bd-films-2c3f8.firebaseapp.com",
   projectId: "bd-films-2c3f8",
-  appId: "PASTE_FIREBASE_WEB_APP_ID"
+  messagingSenderId: "484312743094",
+  appId: "1:484312743094:web:d78ef08581727352b3ba17"
 };
