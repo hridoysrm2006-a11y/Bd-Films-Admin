@@ -298,12 +298,13 @@ function renderBulkPreview(){
 async function publishBulkMovies(){
  const btn=$("#bulkPublishBtn");if(btn)btn.disabled=true;
  let added=0,skipped=0,failed=0;
+ const knownIds=new Set(contentCache.map(x=>String(x.tmdbId||"")).filter(Boolean));
  for(let i=0;i<bulkRows.length;i++){
   const r=bulkRows[i];
   try{
-   if(contentCache.some(x=>String(x.tmdbId||"")===String(r.match.id))){skipped++;continue;}
+   if(knownIds.has(String(r.match.id))){skipped++;continue;}
    const details=await movieDetails(r.match.id),payload=movieToContent(details,r.streamUrl);
-   await addDoc(collection(db,"content"),{...payload,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});added++;
+   await addDoc(collection(db,"content"),{...payload,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});knownIds.add(String(r.match.id));added++;
   }catch(e){failed++;r.error=e.message;}
   if(btn)btn.textContent="Publishing… "+(i+1)+"/"+bulkRows.length;
  }
