@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>BD Films Admin</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<section id="authScreen" class="auth-screen">
+  <form id="loginForm" class="auth-card">
+    <div class="brand">BD FILMS <span>ADMIN</span></div>
+    <p class="muted">Secure administrator sign in</p>
+    <label>Email address<input name="email" type="email" autocomplete="username" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <p class="error" id="loginError" role="alert"></p>
+    <button class="btn primary" type="submit">Sign in</button>
+  </form>
+</section>
+<div id="appShell" hidden>
+<aside id="sidebar">
+  <div class="brand">BD FILMS <span>ADMIN</span></div>
+  <nav>
+    <a href="#dashboard" data-route="dashboard">Dashboard</a>
+    <a href="#content" data-route="content">Movies / Series / Anime</a>
+    <a href="#banners" data-route="banners">Popup & Facebook banners</a>
+    <a href="#update" data-route="update">App update</a>
+  </nav>
+  <p class="demo">Production mode · Firebase connected</p>
+  <button id="logoutBtn" class="btn">Sign out</button>
+</aside>
+<div id="backdrop"></div>
+<div class="page">
+  <header>
+    <button id="menuBtn" class="btn" aria-label="Open menu">☰</button>
+    <h1 id="heading">Dashboard</h1>
+    <span id="adminName" class="muted"></span>
+  </header>
+  <main id="view"></main>
+</div>
+</div>
+<dialog id="modal"></dialog>
+<div id="toasts" aria-live="polite"></div>
+<script src="https://cdn.jsdelivr.net/npm/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+<script type="module" src="script.js"></script>
+</body>
+</html>
