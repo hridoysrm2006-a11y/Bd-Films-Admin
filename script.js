@@ -2,6 +2,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebas
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 import { getFirestore, collection, doc, getDoc, getDocs, addDoc, setDoc, deleteDoc, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
+import { searchMovies, discoverMovies, movieDetails, movieToContent, imageUrl } from "./tmdb-api.js";
 
 const $ = (s, root=document) => root.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -10,7 +11,8 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 let currentUser = null, route = "dashboard", contentCache = [], noticeCache = [], updateCache = null;
-const titles = { dashboard:"Dashboard", content:"Movies / Series / Anime", banners:"Popup & Facebook banners", update:"App update" };
+let tmdbResults=[], tmdbPage=1, tmdbMode="popular", bulkRows=[];
+const titles = { dashboard:"Dashboard", content:"Movies / Series / Anime", import:"TMDb Search & Bulk Import", banners:"Popup & Facebook banners", update:"App update" };
 
 function toast(message, error=false) {
   const node=document.createElement("div"); node.className="toast"+(error?" toast-error":""); node.textContent=message;
@@ -52,9 +54,11 @@ function render() {
   const view=$("#view");
   if(route==="dashboard") view.innerHTML=dashboardView();
   if(route==="content") view.innerHTML=contentView();
+  if(route==="import") view.innerHTML=importView();
   if(route==="banners") view.innerHTML=bannersView();
   if(route==="update") view.innerHTML=updateView();
   window.lucide?.createIcons();
+  if(route==="import" && !tmdbResults.length) loadTmdbResults();
 }
 function dashboardView() {
   const visible=contentCache.filter(x=>x.isVisible===true).length;
@@ -205,6 +209,109 @@ function noticeForm(index=null,type="popup") {
   catch(err){ $("#noticeError",m).textContent=err.message; }
  };
 }
+
+function importView() {
+ return `<section class="panel import-panel">
+  <h2>TMDb Movie Search</h2>
+  <p class="muted">Search or browse TMDb movies. Select a title, add its M3U8 stream URL, then save directly to Firestore.</p>
+  <div class="toolbar import-toolbar">
+   <input id="tmdbSearch" type="search" placeholder="Search movie title…">
+   <button class="btn primary" id="tmdbSearchBtn">Search</button>
+   <select id="tmdbCategory"><option value="popular">Popular</option><option value="trending">Trending</option><option value="top_rated">Top Rated</option><option value="upcoming">Upcoming</option></select>
+   <button class="btn" id="tmdbBrowseBtn">Browse</button>
+  </div>
+  <div id="tmdbStatus" class="muted">Loading popular movies…</div>
+  <div id="tmdbGrid" class="tmdb-grid">${tmdbCards()}</div>
+  <div class="actions"><button class="btn" id="tmdbPrev" ${tmdbPage<=1?"disabled":""}>Previous</button><span class="muted">Page ${tmdbPage}</span><button class="btn" id="tmdbNext">Next</button></div>
+ </section>
+ <section class="panel bulk-panel">
+  <h2>Bulk Movie Import</h2>
+  <p class="muted">One movie per line: <code>Movie title | https://video.example/movie.m3u8</code>. TMDb metadata and posters are matched automatically. Review before publishing.</p>
+  <textarea id="bulkInput" rows="8" placeholder="Avengers Doomsday | https://example.com/avengers.m3u8&#10;The Raid | https://example.com/raid.m3u8"></textarea>
+  <div class="actions"><button class="btn primary" id="bulkMatchBtn">Match & Preview</button><button class="btn" id="bulkClearBtn">Clear</button></div>
+  <div id="bulkStatus" class="muted"></div><div id="bulkPreview"></div>
+ </section>`;
+}
+function tmdbCards(){
+ return tmdbResults.map(m=>`<article class="tmdb-card">
+  <img src="${esc(imageUrl(m.poster_path))}" alt="" onerror="this.style.visibility='hidden'">
+  <div class="tmdb-card-info"><b>${esc(m.title||m.original_title)}</b><small>${esc((m.release_date||"").slice(0,4))} · ★ ${Number(m.vote_average||0).toFixed(1)}</small>
+  <button class="btn primary" data-tmdb-select="${esc(m.id)}">Select movie</button></div></article>`).join("") || '<div class="empty">No TMDb results.</div>';
+}
+async function loadTmdbResults(){
+ const status=$("#tmdbStatus"); if(status) status.textContent="Loading TMDb…";
+ try{
+  const q=$("#tmdbSearch")?.value.trim();
+  const data=q?await searchMovies(q,tmdbPage):await discoverMovies(tmdbMode,tmdbPage);
+  tmdbResults=data.results||[];
+  const grid=$("#tmdbGrid"); if(grid) grid.innerHTML=tmdbCards();
+  if(status) status.textContent=(data.total_results||0)+" TMDb results · Page "+tmdbPage;
+  const prev=$("#tmdbPrev"); if(prev) prev.disabled=tmdbPage<=1;
+  const next=$("#tmdbNext"); if(next) next.disabled=tmdbPage>=(data.total_pages||1);
+ }catch(err){if(status)status.textContent=err.message;toast(err.message,true);}
+}
+async function selectTmdbMovie(id){
+ try{
+  const m=await movieDetails(id), item=movieToContent(m);
+  if(contentCache.some(x=>String(x.tmdbId||"")===String(m.id))){toast("This TMDb movie is already in Firestore.",true);return;}
+  const modal=openDialog(`<h2>Add TMDb movie</h2><article class="item"><img src="${esc(item.posterUrl)}" alt=""><div class="info"><h3>${esc(item.title)}</h3><p class="muted">${esc(item.year)} · ★ ${esc(item.rating)}</p><p>${esc(item.description)}</p></div></article>
+   <form id="tmdbAddForm" class="fields">
+    ${field("M3U8 stream URL","streamUrl","","required type=\"url\" class=\"full\"")}
+    ${field("Optional download URL","downloadUrl","","type=\"url\" class=\"full\"")}
+    <div class="error full" id="tmdbAddError"></div><div class="actions full"><button class="btn primary">Add Movie to Firestore</button><button type="button" class="btn" data-close>Cancel</button></div>
+   </form>`);
+  $("#tmdbAddForm",modal).onsubmit=async e=>{
+   e.preventDefault();const fd=new FormData(e.currentTarget),url=String(fd.get("streamUrl")||"").trim(),download=String(fd.get("downloadUrl")||"").trim();
+   if(!validUrl(url)||download&&!validUrl(download)){ $("#tmdbAddError",modal).textContent="Enter valid HTTPS stream and optional download URLs.";return;}
+   try{await addDoc(collection(db,"content"),{...item,streamUrl:url,downloadUrl:download,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});modal.close();await refresh();toast("Movie added to Firestore");}
+   catch(err){$("#tmdbAddError",modal).textContent=err.message;}
+  };
+ }catch(err){toast(err.message,true);}
+}
+function parseBulkRows(raw){
+ return raw.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).map((line,i)=>{
+  const parts=line.split("|");return {line:i+1,title:(parts[0]||"").trim(),streamUrl:(parts.slice(1).join("|")||"").trim(),match:null,status:"pending"};
+ });
+}
+async function matchBulkRows(){
+ bulkRows=parseBulkRows($("#bulkInput")?.value||"");
+ if(!bulkRows.length){toast("Paste at least one title and M3U8 URL.",true);return;}
+ if(bulkRows.some(x=>!x.title||!validUrl(x.streamUrl))){toast("Every line must contain a title and valid HTTPS stream URL separated by |.",true);return;}
+ const status=$("#bulkStatus");status.textContent="Matching "+bulkRows.length+" movies with TMDb…";
+ for(let i=0;i<bulkRows.length;i++){
+  const row=bulkRows[i];
+  try{
+   const data=await searchMovies(row.title,1), list=data.results||[];
+   const norm=x=>String(x||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+   row.match=list.find(m=>norm(m.title)===norm(row.title))||list[0]||null;
+   row.status=row.match?"matched":"not-found";
+  }catch(e){row.status="error";row.error=e.message;}
+  status.textContent="Matched "+(i+1)+" / "+bulkRows.length;
+  renderBulkPreview();
+ }
+ status.textContent="Preview ready. Check each match before publishing.";
+}
+function renderBulkPreview(){
+ const host=$("#bulkPreview");if(!host)return;
+ host.innerHTML=`<div class="bulk-table-wrap"><table class="bulk-table"><thead><tr><th>Input title</th><th>TMDb match</th><th>Stream URL</th><th>Status</th></tr></thead><tbody>${bulkRows.map((r,i)=>`<tr><td>${esc(r.title)}</td><td>${r.match?`<img class="mini-poster" src="${esc(imageUrl(r.match.poster_path))}"><b>${esc(r.match.title)}</b><small>${esc((r.match.release_date||"").slice(0,4))}</small>`:"No match"}</td><td class="url-cell">${esc(r.streamUrl)}</td><td>${esc(r.status)}</td></tr>`).join("")}</tbody></table></div><div class="actions"><button class="btn primary" id="bulkPublishBtn" ${bulkRows.some(r=>!r.match)?"disabled":""}>Publish matched movies (${bulkRows.length})</button></div>`;
+}
+async function publishBulkMovies(){
+ const btn=$("#bulkPublishBtn");if(btn)btn.disabled=true;
+ let added=0,skipped=0,failed=0;
+ for(let i=0;i<bulkRows.length;i++){
+  const r=bulkRows[i];
+  try{
+   if(contentCache.some(x=>String(x.tmdbId||"")===String(r.match.id))){skipped++;continue;}
+   const details=await movieDetails(r.match.id),payload=movieToContent(details,r.streamUrl);
+   await addDoc(collection(db,"content"),{...payload,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});added++;
+  }catch(e){failed++;r.error=e.message;}
+  if(btn)btn.textContent="Publishing… "+(i+1)+"/"+bulkRows.length;
+ }
+ await refresh();
+ const status=$("#bulkStatus");if(status)status.textContent=`Finished: ${added} added · ${skipped} duplicates skipped · ${failed} failed.`;
+ toast(`Bulk import complete: ${added} added, ${skipped} skipped, ${failed} failed.`,failed>0);
+}
+
 async function refresh(){await loadData();render();}
 async function deleteContentTree(contentId){
  const seasons=await getDocs(collection(db,"content",contentId,"seasons"));
@@ -238,6 +345,14 @@ document.addEventListener("click",async e=>{
  const t=e.target;
  if(t.matches("[data-close]")){$("#modal").close();return;}
  if(t.id==="addContent")contentForm();
+ if(t.id==="tmdbSearchBtn"){tmdbPage=1;loadTmdbResults();}
+ if(t.id==="tmdbBrowseBtn"){tmdbMode=$("#tmdbCategory").value;$("#tmdbSearch").value="";tmdbPage=1;loadTmdbResults();}
+ if(t.id==="tmdbPrev"){tmdbPage=Math.max(1,tmdbPage-1);loadTmdbResults();}
+ if(t.id==="tmdbNext"){tmdbPage++;loadTmdbResults();}
+ if(t.matches("[data-tmdb-select]"))selectTmdbMovie(t.dataset.tmdbSelect);
+ if(t.id==="bulkMatchBtn")matchBulkRows();
+ if(t.id==="bulkClearBtn"){$("#bulkInput").value="";bulkRows=[];$("#bulkPreview").innerHTML="";$("#bulkStatus").textContent="";}
+ if(t.id==="bulkPublishBtn")publishBulkMovies();
  if(t.matches("[data-edit-content]")){const x=contentCache.find(v=>v.id===t.dataset.editContent);if(x)contentForm(x);}
  if(t.matches("[data-episodes]"))episodeManager(t.dataset.episodes);
  if(t.matches("[data-delete-content]")){if(confirm("Permanently delete this title and all its seasons and episodes?")){await deleteContentTree(t.dataset.deleteContent);await refresh();toast("Title and episodes deleted");}}
