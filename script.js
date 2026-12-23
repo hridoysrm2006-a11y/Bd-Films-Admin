@@ -28,9 +28,17 @@ async function verifyAdmin(user) {
 async function loadData() {
   const c=await getDocs(query(collection(db,"content"),orderBy("createdAt","desc")));
   contentCache=c.docs.map(s=>({id:s.id,...s.data()}));
-  const n=await getDoc(doc(db,"app_config","notices"));
+  let n=await getDoc(doc(db,"app_config","notices"));
+  if(!n.exists()){
+    await setDoc(doc(db,"app_config","notices"),{isPublished:true,notices:[],updatedAt:serverTimestamp()});
+    n=await getDoc(doc(db,"app_config","notices"));
+  }
   noticeCache=n.exists() ? (n.data().notices || []) : [];
-  const u=await getDoc(doc(db,"app_config","update"));
+  let u=await getDoc(doc(db,"app_config","update"));
+  if(!u.exists()){
+    await setDoc(doc(db,"app_config","update"),{isPublished:true,isEnabled:false,latestVersionCode:1,latestVersionName:"1.0",title:"Update Available",changelog:"",updateUrl:"",isForceUpdate:false,updatedAt:serverTimestamp()});
+    u=await getDoc(doc(db,"app_config","update"));
+  }
   updateCache=u.exists()?u.data():null;
 }
 function nav() {
@@ -198,6 +206,15 @@ function noticeForm(index=null,type="popup") {
  };
 }
 async function refresh(){await loadData();render();}
+async function deleteContentTree(contentId){
+ const seasons=await getDocs(collection(db,"content",contentId,"seasons"));
+ for(const season of seasons.docs){
+  const episodes=await getDocs(collection(db,"content",contentId,"seasons",season.id,"episodes"));
+  for(const episode of episodes.docs) await deleteDoc(episode.ref);
+  await deleteDoc(season.ref);
+ }
+ await deleteDoc(doc(db,"content",contentId));
+}
 $("#loginForm").addEventListener("submit",async e=>{
  e.preventDefault();$("#loginError").textContent="";
  if(!requireConfig()){ $("#loginError").textContent="Firebase Web config is missing. Complete firebase-config.js using FIREBASE_SETUP.md.";return; }
@@ -223,7 +240,7 @@ document.addEventListener("click",async e=>{
  if(t.id==="addContent")contentForm();
  if(t.matches("[data-edit-content]")){const x=contentCache.find(v=>v.id===t.dataset.editContent);if(x)contentForm(x);}
  if(t.matches("[data-episodes]"))episodeManager(t.dataset.episodes);
- if(t.matches("[data-delete-content]")){if(confirm("Permanently delete this title? Subcollection seasons/episodes must be removed separately.")){await deleteDoc(doc(db,"content",t.dataset.deleteContent));await refresh();toast("Title deleted");}}
+ if(t.matches("[data-delete-content]")){if(confirm("Permanently delete this title and all its seasons and episodes?")){await deleteContentTree(t.dataset.deleteContent);await refresh();toast("Title and episodes deleted");}}
  if(t.id==="addPopup")noticeForm(null,"popup");
  if(t.id==="addFacebook")noticeForm(null,"facebook");
  if(t.matches("[data-edit-notice]"))noticeForm(Number(t.dataset.editNotice),noticeCache[Number(t.dataset.editNotice)]?.isFacebookGroup?"facebook":"popup");
